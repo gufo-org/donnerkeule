@@ -52,11 +52,53 @@ MODULE_PARM_DESC(dmabuf_verbs,
  * Use the ordinary serialized ring worker; never consume descriptors here. */
 static uint dmabuf_poll_us;
 static bool dmabuf_poll_control;
-#ifdef TBV_DEV_PARAMS
-module_param(dmabuf_poll_us, uint, 0444);
-MODULE_PARM_DESC(dmabuf_poll_us,
-	"Descriptor ring progress interval in microseconds; 0 keeps IRQ/10ms watchdog behavior");
 
+/* Writable at runtime (/sys/module/thunderbolt_ibverbs/parameters/): a new
+ * interval applies from the next timer tick, 0 stops the timer after its
+ * current tick. Batches count themselves for the timer by their own flag, so
+ * a change between submission and release keeps the count balanced. */
+static int tbv_dmabuf_poll_us_set(const char *val, const struct kernel_param *kp)
+{
+	uint v;
+	int ret = kstrtouint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	if (v && (v < 10 || v > 10000))
+		return -EINVAL;
+	if (!v && READ_ONCE(dmabuf_poll_control))
+		return -EINVAL;
+	WRITE_ONCE(dmabuf_poll_us, v);
+	return 0;
+}
+
+static const struct kernel_param_ops tbv_dmabuf_poll_us_ops = {
+	.set = tbv_dmabuf_poll_us_set,
+	.get = param_get_uint,
+};
+module_param_cb(dmabuf_poll_us, &tbv_dmabuf_poll_us_ops, &dmabuf_poll_us, 0644);
+MODULE_PARM_DESC(dmabuf_poll_us,
+	"Descriptor ring progress interval in microseconds, 10..10000; 0 keeps IRQ/10ms watchdog behavior (writable at runtime)");
+
+/* Sleeps between retries on the descriptor TX path. Both writable at
+ * runtime; each sleep is usleep_range(v, 2 * v). */
+static uint dmabuf_status_retry_us = 100;
+module_param(dmabuf_status_retry_us, uint, 0644);
+MODULE_PARM_DESC(dmabuf_status_retry_us,
+	"Sleep before re-polling STATUS while DONE is pending, in microseconds (default: 100)");
+static uint dmabuf_busy_retry_us = 1000;
+module_param(dmabuf_busy_retry_us, uint, 0644);
+MODULE_PARM_DESC(dmabuf_busy_retry_us,
+	"Sleep before retrying PREPARE after BUSY or RNR without a credit, in microseconds (default: 1000)");
+
+static void tbv_dmabuf_retry_sleep(uint *param)
+{
+	uint us = clamp_t(uint, READ_ONCE(*param), 1, 100000);
+
+	usleep_range(us, 2 * us);
+}
+
+#ifdef TBV_DEV_PARAMS
 module_param(dmabuf_poll_control, bool, 0444);
 MODULE_PARM_DESC(dmabuf_poll_control,
 	"Also progress existing XDomain control rings while a verbs QP exists; requires dmabuf_poll_us");
@@ -233,6 +275,8 @@ struct tbv_dmabuf_batch {
 	wait_queue_head_t wait;
 	u32 count;
 	bool submitted;
+	/* Counted in dmabuf_engine.progress_batches. */
+	bool progress;
 	bool tx;
 	/* tbv_dmabuf_cancel() was called for this batch's WR (tx_lock): no new
 	 * PREPARE; armed frames are still posted and drained. */
@@ -730,7 +774,7 @@ static void tbv_dmabuf_batch_drop(struct tbv_dmabuf_batch *batch, bool abort)
 		if (lane->rail)
 			tbv_rail_put(lane->rail);
 	}
-	if (dmabuf_poll_us && batch->submitted)
+	if (batch->progress)
 		atomic_dec(&dmabuf_engine.progress_batches);
 	memset(batch, 0, sizeof(*batch));
 	tbv_perf_span(&perf, "batch_release", perf_start, abort ? -ECANCELED : 0, 0);
@@ -1201,6 +1245,8 @@ out:
 
 static bool tbv_dmabuf_progress_active(void)
 {
+	if (!READ_ONCE(dmabuf_poll_us))
+		return false;
 	return atomic_read(&dmabuf_engine.progress_batches) ||
 		(dmabuf_poll_control &&
 		 atomic_read(&dmabuf_engine.state->verbs_qps));
@@ -1211,14 +1257,15 @@ static bool tbv_dmabuf_progress_active(void)
 static void tbv_dmabuf_progress_start(void)
 {
 	unsigned long flags;
+	unsigned int us = READ_ONCE(dmabuf_poll_us);
 
-	if (!dmabuf_verbs || !dmabuf_poll_us)
+	if (!dmabuf_verbs || !us)
 		return;
 	spin_lock_irqsave(&dmabuf_engine.progress_lock, flags);
 	if (!dmabuf_engine.progress_stopping && !dmabuf_engine.progress_running) {
 		dmabuf_engine.progress_running = true;
 		hrtimer_start(&dmabuf_engine.progress_timer,
-			ns_to_ktime((u64)dmabuf_poll_us * NSEC_PER_USEC),
+			ns_to_ktime((u64)us * NSEC_PER_USEC),
 			HRTIMER_MODE_REL);
 	}
 	spin_unlock_irqrestore(&dmabuf_engine.progress_lock, flags);
@@ -1344,14 +1391,16 @@ static enum hrtimer_restart tbv_dmabuf_progress_timer(struct hrtimer *timer)
 {
 	unsigned long flags;
 	enum hrtimer_restart restart = HRTIMER_NORESTART;
+	unsigned int us = READ_ONCE(dmabuf_poll_us);
 
 	spin_lock_irqsave(&dmabuf_engine.progress_lock, flags);
-	if (dmabuf_engine.progress_stopping || !tbv_dmabuf_progress_active()) {
+	if (dmabuf_engine.progress_stopping || !us ||
+	    !tbv_dmabuf_progress_active()) {
 		dmabuf_engine.progress_running = false;
 	} else {
 		atomic64_inc(&dmabuf_progress_ticks);
 		queue_work(dmabuf_engine.progress_wq, &dmabuf_engine.progress_work);
-		hrtimer_forward_now(timer, ns_to_ktime((u64)dmabuf_poll_us * NSEC_PER_USEC));
+		hrtimer_forward_now(timer, ns_to_ktime((u64)us * NSEC_PER_USEC));
 		restart = HRTIMER_RESTART;
 	}
 	spin_unlock_irqrestore(&dmabuf_engine.progress_lock, flags);
@@ -1383,7 +1432,8 @@ static int tbv_dmabuf_batch_post(struct tbv_dmabuf_batch *batch, bool tx)
 		return 0;
 	if (!batch->submitted) {
 		batch->submitted = true;
-		if (dmabuf_poll_us) {
+		if (READ_ONCE(dmabuf_poll_us)) {
+			batch->progress = true;
 			atomic_inc(&dmabuf_engine.progress_batches);
 			tbv_dmabuf_progress_start();
 		}
@@ -2723,7 +2773,7 @@ static void tbv_dmabuf_tx_wait_rnr(struct tbv_dmabuf_tx_ctx *c)
 			c->fsm.rnr--;
 		return;
 	}
-	usleep_range(1000, 2000);
+	tbv_dmabuf_retry_sleep(&dmabuf_busy_retry_us);
 	tbv_perf_wire(&c->m, true, "prepare_retry_sleep", perf_start,
 		      TBV_DMABUF_RNR, c->fsm.rnr);
 }
@@ -2854,7 +2904,7 @@ static int tbv_dmabuf_tx_batch(struct tbv_dmabuf_tx_ctx *c)
 			act = TBV_DMABUF_TX_ACT_ARM;
 			continue;
 		case TBV_DMABUF_TX_ACT_SLEEP_ARM:
-			usleep_range(1000, 2000);
+			tbv_dmabuf_retry_sleep(&dmabuf_busy_retry_us);
 			tbv_perf_wire(&c->m, true, "prepare_retry_sleep",
 				      tbv_perf_clock(), status, c->fsm.rnr);
 			act = TBV_DMABUF_TX_ACT_ARM;
@@ -2872,7 +2922,7 @@ static int tbv_dmabuf_tx_batch(struct tbv_dmabuf_tx_ctx *c)
 			if (!c->pending) {
 				u64 perf_sleep = tbv_perf_clock();
 
-				usleep_range(100, 200);
+				tbv_dmabuf_retry_sleep(&dmabuf_status_retry_us);
 				tbv_perf_wire(&c->m, true, "status_retry_sleep",
 					      perf_sleep, status, 0);
 			}
@@ -3220,16 +3270,15 @@ int tbv_dmabuf_start(struct tbv_state *state)
 	INIT_WORK(&dmabuf_engine.progress_work, tbv_dmabuf_progress_work);
 	hrtimer_setup(&dmabuf_engine.progress_timer, tbv_dmabuf_progress_timer,
 		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	if (dmabuf_poll_us) {
-		dmabuf_engine.progress_wq = alloc_workqueue("tbv_dmabuf_progress",
-			WQ_UNBOUND | WQ_HIGHPRI, 1);
-		if (!dmabuf_engine.progress_wq) {
-			destroy_workqueue(dmabuf_engine.post_wq);
-			destroy_workqueue(dmabuf_engine.tx_wq);
-			dmabuf_engine.post_wq = NULL;
-			dmabuf_engine.tx_wq = NULL;
-			return -ENOMEM;
-		}
+	/* Always: dmabuf_poll_us can be turned on at runtime. */
+	dmabuf_engine.progress_wq = alloc_workqueue("tbv_dmabuf_progress",
+		WQ_UNBOUND | WQ_HIGHPRI, 1);
+	if (!dmabuf_engine.progress_wq) {
+		destroy_workqueue(dmabuf_engine.post_wq);
+		destroy_workqueue(dmabuf_engine.tx_wq);
+		dmabuf_engine.post_wq = NULL;
+		dmabuf_engine.tx_wq = NULL;
+		return -ENOMEM;
 	}
 	memset(&dmabuf_engine.rx, 0, sizeof(dmabuf_engine.rx));
 	memset(dmabuf_engine.credits, 0, sizeof(dmabuf_engine.credits));

@@ -8597,6 +8597,29 @@ static const struct ib_device_ops tbv_ibdev_ops = {
 	INIT_RDMA_OBJ_SIZE(ib_qp, tbv_qp, base),
 };
 
+
+/*
+ * node_desc names the cable, not the probe order. The XDomain UUIDs are the
+ * host routers' UUIDs, one per USB4 domain: the local one of a rail here is
+ * the remote one of the same cable on the peer, whatever ib_device name each
+ * host gave it. Matching on them pairs devices of the same cable across hosts
+ * (sysfs /sys/class/infiniband/<dev>/node_desc).
+ */
+static void tbv_ibdev_set_node_desc(struct tbv_ibdev *dev,
+				    const struct tbv_rail *rail)
+{
+	const struct tb_xdomain *xd = rail->peer ? rail->peer->xd : NULL;
+
+	if (xd && xd->local_uuid && xd->remote_uuid)
+		snprintf(dev->base.node_desc, sizeof(dev->base.node_desc),
+			 "tbv l=%8phN r=%8phN lane=%u",
+			 xd->local_uuid, xd->remote_uuid, rail->native_lane);
+	else
+		snprintf(dev->base.node_desc, sizeof(dev->base.node_desc),
+			 "tbv peer=%u rail=%u",
+			 rail->peer ? rail->peer->peer_id : 0, rail->rail_id);
+}
+
 static int tbv_ibdev_register_one(struct tbv_state *state,
 				  struct tbv_rail *rail,
 				  const char *name,
@@ -8627,6 +8650,7 @@ static int tbv_ibdev_register_one(struct tbv_state *state,
 		cpu_to_be64(0x0200544256524253ULL +
 			    ((u64)rail->peer->peer_id << 24) +
 			    rail->rail_id);
+	tbv_ibdev_set_node_desc(dev, rail);
 	dev->base.uverbs_cmd_mask |=
 		BIT_ULL(IB_USER_VERBS_CMD_POST_SEND) |
 		BIT_ULL(IB_USER_VERBS_CMD_POST_RECV) |

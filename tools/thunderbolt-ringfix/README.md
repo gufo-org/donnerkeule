@@ -9,6 +9,7 @@ running kernel.
 | `0001-thunderbolt-Do-not-match-XDomain-responses` | `tb_xdomain_match()` can match a received packet to a fire-and-forget XDomain response, whose request is then released twice (`refcount_t: underflow` in `tb_cfg_request_work`, a use-after-free). |
 | `0002-thunderbolt-Flush-the-ring-interrupt-status-clear` | On AMD NHIs `ring_msix()` clears the ring's interrupt status with a posted write that can land after the next completion and erase it; that frame then waits for some later interrupt: ~75 ms stalls (one QP ACK timeout) and native-mode retransmits. Reads the register back after the clear. |
 | `0003-thunderbolt-Clear-the-ring-interrupt-status-in-ring_work` | Makes 0002 cheap: for rings without `start_poll` the status is cleared in `ring_work()`, after the frames already completed are handed out, followed by the read-back and a second scan. One read per batch instead of per interrupt, and about half the interrupts. |
+| `0004-thunderbolt-Unregister-unplugged-XDomains-before-removing-the-domain` | `tb_domain_remove()` never unregisters the XDomains `tb_switch_remove()` marked unplugged: unloading `thunderbolt` with peers connected leaves their XDomain and service devices registered with pointers into the unloaded module (stale XDomains after a reload, oopses at reboot). From LostVector/donnerkeule, qualified there on Linux 7.3 with three unload/reload cycles. |
 
 Measured on two AXB35-02 hosts with USB4 H2H on (Fedora 7.3.4, November
 2026), against the stock module:
