@@ -29,6 +29,8 @@ static void release(void *p) { if(p) { --allocations;free(p); } }
 #define kcalloc(n,s,f) allocate(n,s)
 #define kzalloc(n,f) allocate(1,n)
 #define kfree(p) release(p)
+#define kvcalloc(n,s,f) allocate(n,s)
+#define kvfree(p) release(p)
 struct device { int refs; };
 static struct device *get_device(struct device *d) { ++d->refs;return d; }
 static void put_device(struct device *d) { --d->refs; }
