@@ -38,6 +38,22 @@ The `l=` of a device on one host is the `r=` of the device on the same cable on
 the other host, whatever names the two hosts gave them (`usb4_rdma0` against
 `usb4_rdma5`). Pair devices on that, not on the name.
 
+## Corrupt frames are resent
+
+A batch whose frames all arrived but some with a CRC error is sent again, up to 3
+times, instead of stopping its rails until both modules are reloaded. The receiver logs
+`rail 0x… received corrupt frames, asking for resend 1 of 3`; `dmabuf_resend_rx` and
+`dmabuf_resend_tx` in the debugfs `summary` count them. Lost frames still stop the
+rails. To try it on a healthy link, make the receiver treat its 1000th next frame as
+corrupt:
+
+```sh
+echo 'frame corrupt skip=1000' | sudo tee /sys/module/thunderbolt_ibverbs/parameters/dmabuf_fault
+```
+
+Load the same build on both hosts. Details: `docs/GPU_VERBS.md`, "Placement, ordering
+and errors".
+
 ## Thunderbolt core patch 0004
 
 `tools/thunderbolt-ringfix/patches/0004-...` unregisters the XDomains a removed

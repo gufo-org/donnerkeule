@@ -132,6 +132,42 @@ static void test_commit_err_and_zero_byte_done(void)
 	assert(tbv_dmabuf_tx_fsm_result(&fsm) == 0);
 }
 
+static void test_resend(void)
+{
+	struct tbv_dmabuf_tx_fsm fsm;
+	int canceled;
+
+	/* RESEND posts the same batch again without a new PREPARE. A WR canceled
+	 * after its frames were posted once more finishes that batch. */
+	for (canceled = 0; canceled < 2; canceled++) {
+		tbv_dmabuf_tx_fsm_init(&fsm, 3, 3, true, 0);
+		assert(tbv_dmabuf_tx_fsm_step(&fsm, TBV_DMABUF_TX_EV_DMA_OK, 0, false) ==
+		       TBV_DMABUF_TX_ACT_WAIT_DONE);
+		assert(tbv_dmabuf_tx_fsm_step(&fsm, TBV_DMABUF_TX_EV_DONE_RESEND, 0, false) ==
+		       TBV_DMABUF_TX_ACT_POST);
+		assert(tbv_dmabuf_tx_fsm_step(&fsm, TBV_DMABUF_TX_EV_POST_OK, 0, false) ==
+		       TBV_DMABUF_TX_ACT_WAIT_DMA);
+		assert(tbv_dmabuf_tx_fsm_step(&fsm, canceled ? TBV_DMABUF_TX_EV_DMA_DRAINED :
+				TBV_DMABUF_TX_EV_DMA_OK, 0, false) == TBV_DMABUF_TX_ACT_WAIT_DONE);
+		assert(tbv_dmabuf_tx_fsm_step(&fsm, TBV_DMABUF_TX_EV_DONE_OK, 0, false) ==
+		       TBV_DMABUF_TX_ACT_FINISH);
+		assert(tbv_dmabuf_tx_fsm_result(&fsm) == (canceled ? -ECANCELED : 0));
+	}
+	/* A WR canceled before that is not posted again: abort. */
+	tbv_dmabuf_tx_fsm_init(&fsm, 3, 3, true, 0);
+	tbv_dmabuf_tx_fsm_step(&fsm, TBV_DMABUF_TX_EV_DMA_DRAINED, 0, false);
+	tbv_dmabuf_tx_fsm_step(&fsm, TBV_DMABUF_TX_EV_DONE_RESEND, 0, false);
+	assert(tbv_dmabuf_tx_fsm_step(&fsm, TBV_DMABUF_TX_EV_POST_ERR, -ECANCELED, false) ==
+	       TBV_DMABUF_TX_ACT_ABORT);
+	assert(tbv_dmabuf_tx_needs_abort(&fsm) && tbv_dmabuf_tx_fsm_result(&fsm) == -ECANCELED);
+	/* The receiver gave up: abort, which stops the rails. */
+	tbv_dmabuf_tx_fsm_init(&fsm, 3, 3, true, 0);
+	tbv_dmabuf_tx_fsm_step(&fsm, TBV_DMABUF_TX_EV_DMA_OK, 0, false);
+	assert(tbv_dmabuf_tx_fsm_step(&fsm, TBV_DMABUF_TX_EV_DONE_ERR, -EBADMSG, false) ==
+	       TBV_DMABUF_TX_ACT_ABORT);
+	assert(tbv_dmabuf_tx_needs_abort(&fsm));
+}
+
 int main(void)
 {
 	test_normal_prepare_post_done();
@@ -139,6 +175,7 @@ int main(void)
 	test_cancel_rules();
 	test_rnr_and_retries();
 	test_commit_err_and_zero_byte_done();
+	test_resend();
 	puts("dmabuf tx fsm smoke OK");
 	return 0;
 }

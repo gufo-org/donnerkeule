@@ -127,6 +127,7 @@ static bool dmabuf_reuse_buffers = true;
 static atomic64_t dmabuf_cache_hits, dmabuf_cache_misses, dmabuf_cache_bytes;
 static atomic64_t dmabuf_cancel_unposted, dmabuf_cancel_drained, dmabuf_cancel_stopped;
 static atomic64_t dmabuf_cancel_rx_drained, dmabuf_cancel_rx_stopped;
+static atomic64_t dmabuf_resend_tx, dmabuf_resend_rx;
 static atomic64_t dmabuf_host_tx_frames, dmabuf_host_rx_frames;
 static bool dmabuf_credits = true;
 static uint dmabuf_credit_max = SZ_1M;
@@ -181,6 +182,8 @@ void tbv_dmabuf_debugfs_show(struct seq_file *s)
 	seq_printf(s, "dmabuf_cancel_stopped: %lld\n", atomic64_read(&dmabuf_cancel_stopped));
 	seq_printf(s, "dmabuf_cancel_rx_drained: %lld\n", atomic64_read(&dmabuf_cancel_rx_drained));
 	seq_printf(s, "dmabuf_cancel_rx_stopped: %lld\n", atomic64_read(&dmabuf_cancel_rx_stopped));
+	seq_printf(s, "dmabuf_resend_tx: %lld\n", atomic64_read(&dmabuf_resend_tx));
+	seq_printf(s, "dmabuf_resend_rx: %lld\n", atomic64_read(&dmabuf_resend_rx));
 	seq_printf(s, "dmabuf_cache_misses: %lld\n", atomic64_read(&dmabuf_cache_misses));
 	seq_printf(s, "dmabuf_cache_bytes: %lld\n", atomic64_read(&dmabuf_cache_bytes));
 	seq_printf(s, "dmabuf_host_tx_frames: %lld\n", atomic64_read(&dmabuf_host_tx_frames));
@@ -257,6 +260,8 @@ struct tbv_dmabuf_lane {
 	u64 perf_post_started;
 	atomic_t perf_pending;
 	bool perf_active;
+	/* RX: the NHI flagged one of its frames as corrupt. */
+	bool corrupt;
 };
 
 struct tbv_dmabuf_post_group {
@@ -339,6 +344,8 @@ struct tbv_dmabuf_rx {
 	 * names the credit, also one answering a retried PREPARE whose first
 	 * READY the sender never saw; otherwise the sender would RELEASE it. */
 	u32 adopted_credit;
+	/* How often the armed batch was armed again after corrupt frames. */
+	u32 attempt;
 	enum tbv_dmabuf_rx_state state;
 	bool last_valid;
 	bool released;
@@ -851,6 +858,7 @@ static void tbv_dmabuf_complete(struct tb_ring *ring, struct ring_frame *frame,
 						  frame);
 	struct tbv_path *path = &f->lane->rail->path;
 	struct tbv_state *state = path->rail->peer->state;
+	bool corrupt = false;
 	int error = 0;
 
 	/* A one-packet short frame carries only its EOF PDF and reports SOF=0.
@@ -858,16 +866,23 @@ static void tbv_dmabuf_complete(struct tb_ring *ring, struct ring_frame *frame,
 	if (canceled)
 		error = -ECANCELED;
 	else if (!ring->is_tx &&
+		 (frame->flags & (RING_DESC_CRC_ERROR | RING_DESC_BUFFER_OVERRUN) ||
+		  tbv_control_fault_frame()))
+		/* It used up a descriptor, whatever its size and markers say.
+		 * If the rest of the batch lands too, only payload is lost. */
+		corrupt = true;
+	else if (!ring->is_tx &&
 		 ((frame->size ?: TBV_DMABUF_FRAME_BYTES) != f->bytes ||
 		  (frame->sof != TBV_DATA_PDF_FRAME_START &&
-		   (f->bytes > 256 || frame->sof)) || frame->eof != f->eof ||
-		  frame->flags & (RING_DESC_CRC_ERROR | RING_DESC_BUFFER_OVERRUN))) {
+		   (f->bytes > 256 || frame->sof)) || frame->eof != f->eof)) {
 		error = -EBADMSG;
 		pr_debug("RX mismatch size=%u expected=%u sof=%u eof=%u expected_eof=%u flags=%x\n",
 			 frame->size, f->bytes, frame->sof, frame->eof, f->eof, frame->flags);
 	}
 	if (error)
 		atomic_cmpxchg(&f->batch->error, 0, error);
+	if (corrupt)
+		WRITE_ONCE(f->lane->corrupt, true);
 #ifndef TBV_DISABLE_PROFILING
 	if (f->lane->perf_active) {
 		int left = atomic_dec_return(&f->lane->perf_pending);
@@ -889,7 +904,7 @@ static void tbv_dmabuf_complete(struct tb_ring *ring, struct ring_frame *frame,
 		atomic64_inc(&state->data_rx_completed);
 		atomic64_inc(&path->data_rx_completed);
 		atomic64_add(f->bytes, &path->rx_bytes);
-		if (error)
+		if (error || corrupt)
 			atomic64_inc(&state->data_rx_bad_frame);
 	}
 	if (atomic_dec_and_test(&f->batch->pending) || error) {
@@ -905,6 +920,16 @@ static void tbv_dmabuf_complete(struct tb_ring *ring, struct ring_frame *frame,
 		if (!ring->is_tx)
 			queue_work(system_highpri_wq, &dmabuf_engine.rx_complete_work);
 	}
+}
+
+/* The ring overwrites these fields when it completes an RX frame. */
+static void tbv_dmabuf_frame_init(struct tbv_dmabuf_frame *f)
+{
+	INIT_LIST_HEAD(&f->frame.list);
+	f->frame.size = f->bytes % TBV_DMABUF_FRAME_BYTES;
+	f->frame.sof = TBV_DATA_PDF_FRAME_START;
+	f->frame.eof = f->eof;
+	f->frame.flags = 0;
 }
 
 /* A credit RELEASE may nest inside an ordinary TX batch which already leases
@@ -997,16 +1022,13 @@ static int tbv_dmabuf_batch_alloc_impl(struct tbv_dmabuf_batch *batch,
 			u32 offset = (lane->first + n) * TBV_DMABUF_FRAME_BYTES;
 			int ret;
 
-			INIT_LIST_HEAD(&f->frame.list);
 			f->batch = batch;
 			f->lane = lane;
 			f->bytes = min_t(u32, TBV_DMABUF_FRAME_BYTES, m->bytes - offset);
 			/* The per-rail last marker detects a lost interior frame;
 			 * counting completions alone could accept shifted payload. */
 			f->eof = n + 1 == lane->count ? TBV_DATA_PDF_FRAME_END : 2;
-			f->frame.size = f->bytes % TBV_DMABUF_FRAME_BYTES;
-			f->frame.sof = TBV_DATA_PDF_FRAME_START;
-			f->frame.eof = f->eof;
+			tbv_dmabuf_frame_init(f);
 			f->frame.callback = tbv_dmabuf_complete;
 			if (buffer->mr) {
 				ret = tbv_dmabuf_address(buffer->mr, lane->dev,
@@ -1474,6 +1496,36 @@ static int tbv_dmabuf_batch_post(struct tbv_dmabuf_batch *batch, bool tx)
 	return ret;
 }
 
+/* Make a batch whose frames have all completed ready to post once more, with
+ * the same rails, buffers and descriptors' addresses. */
+static int tbv_dmabuf_batch_reset(struct tbv_dmabuf_batch *batch)
+{
+	u32 i, n, frames = 0;
+
+	/* A rail that went away since may have no rings left to flush. */
+	for (i = 0; i < batch->count; i++)
+		if (batch->lanes[i].count && !tbv_dmabuf_rail_ready(batch->lanes[i].rail))
+			return -ENOTCONN;
+	for (i = 0; i < batch->count; i++) {
+		struct tbv_dmabuf_lane *lane = &batch->lanes[i];
+
+		if (!lane->count)
+			continue;
+		/* As in tbv_dmabuf_batch_drop(): the last callback may still run. */
+		flush_work(&(batch->tx ? lane->rail->path.tx_ring :
+					 lane->rail->path.rx_ring)->work);
+		for (n = 0; n < lane->count; n++)
+			tbv_dmabuf_frame_init(&lane->frames[n]);
+		if (lane->perf_active)
+			atomic_set(&lane->perf_pending, lane->count);
+		lane->corrupt = false;
+		frames += lane->count;
+	}
+	atomic_set(&batch->error, 0);
+	atomic_set(&batch->pending, frames);
+	return 0;
+}
+
 static void tbv_dmabuf_batch_kick(struct tbv_dmabuf_batch *batch, bool tx)
 {
 	u32 i;
@@ -1614,6 +1666,56 @@ void tbv_dmabuf_cancel_recv(void *owner)
 	mutex_unlock(&dmabuf_engine.rx_lock);
 }
 
+static bool tbv_dmabuf_batch_corrupt(const struct tbv_dmabuf_batch *batch)
+{
+	u32 i;
+
+	for (i = 0; i < batch->count; i++)
+		if (READ_ONCE(batch->lanes[i].corrupt))
+			return true;
+	return false;
+}
+
+/*
+ * Every frame of the armed batch landed, so both ends of each ring agree on
+ * what comes next, but the NHI flagged some payload as corrupt. Arm the same
+ * pages again for a sender that asks about those very frames; it posts nothing
+ * before it gets RESEND. A frame that never lands, or that an overrun merged
+ * into the one before it, leaves the batch pending: only stopping the rails can
+ * reclaim its descriptor. Should a damaged frame ever show up in two parts, the
+ * second normally follows at once, before the pages are armed again, and the
+ * NHI drops it.
+ */
+static int tbv_dmabuf_rx_resend(struct tbv_dmabuf_wire *m, int status)
+{
+	struct tbv_dmabuf_rx *rx = &dmabuf_engine.rx;
+	u32 i;
+
+	if (status == TBV_DMABUF_RESEND && m->attempt == rx->attempt) {
+		for (i = 0; i < rx->batch.count; i++)
+			if (rx->batch.lanes[i].corrupt)
+				pr_warn_ratelimited("rail %#x received corrupt frames, asking for resend %u of %u\n",
+						    rx->batch.lanes[i].rail->rail_id,
+						    rx->attempt + 1, TBV_DMABUF_MAX_RESENDS);
+		status = tbv_dmabuf_batch_reset(&rx->batch) ?:
+			 tbv_dmabuf_batch_post(&rx->batch, false);
+		if (status) {
+			tbv_dmabuf_rx_finish(status);
+			return status;
+		}
+		rx->attempt++;
+		atomic64_inc(&dmabuf_resend_rx);
+		status = TBV_DMABUF_BUSY;
+	}
+	if (status != TBV_DMABUF_BUSY && status != TBV_DMABUF_RESEND)
+		return status;
+	/* A repeat of a STATUS whose reply was lost gets the same answer. */
+	if (m->attempt + 1 != rx->attempt)
+		return TBV_DMABUF_BUSY;
+	m->attempt++;
+	return TBV_DMABUF_RESEND;
+}
+
 static int tbv_dmabuf_rx_reap_impl(void)
 {
 	struct tbv_dmabuf_rx *rx = &dmabuf_engine.rx;
@@ -1636,6 +1738,12 @@ static int tbv_dmabuf_rx_reap_impl(void)
 	ret = rx->deferred;
 	if (ret)
 		goto fail;
+	if (tbv_dmabuf_batch_corrupt(&rx->batch)) {
+		if (rx->attempt < TBV_DMABUF_MAX_RESENDS)
+			return TBV_DMABUF_RESEND;
+		ret = -EBADMSG;
+		goto fail;
+	}
 	if (!rx->buffer.mr && !rx->buffer.host_mr) {
 		for (i = 0; i < rx->batch.count; i++) {
 			struct tbv_dmabuf_lane *lane = &rx->batch.lanes[i];
@@ -1769,6 +1877,7 @@ static void tbv_dmabuf_spec_adopt(const struct tbv_dmabuf_wire *m, int deferred)
 	rx->request.status = 0;
 	rx->deferred = deferred;
 	rx->adopted_credit = 0;
+	rx->attempt = 0;
 	rx->next_offset = 0;
 	rx->deadline = jiffies + msecs_to_jiffies(30000);
 	tbv_control_put(rx->credit_ctrl);
@@ -2137,6 +2246,7 @@ static int tbv_dmabuf_rx_prepare(struct tbv_state *state,
 		mutex_unlock(&state->lock);
 	}
 	rx->request = *m;
+	rx->attempt = 0;
 	rx->deadline = jiffies + msecs_to_jiffies(30000);
 	ret = tbv_dmabuf_batch_alloc(&rx->batch, m, &rx->buffer, false);
 	if (ret)
@@ -2256,7 +2366,7 @@ int tbv_dmabuf_control_request(struct tbv_peer *peer, struct tbv_control *ctrl,
 		tbv_dmabuf_rx_finish(-ECANCELED);
 		m->status = -ECANCELED;
 	} else {
-		m->status = tbv_dmabuf_rx_reap();
+		m->status = tbv_dmabuf_rx_resend(m, tbv_dmabuf_rx_reap());
 	}
 	mutex_unlock(&dmabuf_engine.rx_lock);
 	tbv_perf_wire(m, false, "control_service", service, m->status, m->op);
@@ -2694,6 +2804,7 @@ static enum tbv_dmabuf_tx_event tbv_dmabuf_tx_build(struct tbv_dmabuf_tx_ctx *c)
 		return TBV_DMABUF_TX_EV_BUILD_ERR;
 	}
 	c->m.offset = c->offset;
+	c->m.attempt = 0;
 	c->m.bytes = min_t(u32, job->hdr.length - c->offset,
 		c->m.count * TBV_DMABUF_BATCH_FRAMES * TBV_DMABUF_FRAME_BYTES);
 	ret = tbv_dmabuf_batch_alloc(batch, &c->m, &job->buffer, true);
@@ -2798,8 +2909,9 @@ static void tbv_dmabuf_tx_wait_rnr(struct tbv_dmabuf_tx_ctx *c)
 static enum tbv_dmabuf_tx_event tbv_dmabuf_tx_post(struct tbv_dmabuf_tx_ctx *c,
 						   int *status_out)
 {
+	struct tbv_dmabuf_batch *batch = &c->job->batch;
 	u64 perf_start = tbv_perf_clock();
-	int ret;
+	int ret = 0;
 
 	dma_wmb();
 	/* The receiver is armed for these frames (READY or a credit's
@@ -2808,7 +2920,19 @@ static enum tbv_dmabuf_tx_event tbv_dmabuf_tx_post(struct tbv_dmabuf_tx_ctx *c,
 	 * QP destroy waits for this worker, so the buffer stays valid;
 	 * the wait below bounds a canceled batch to the drain time. */
 	mutex_lock(&dmabuf_engine.tx_lock);
-	ret = tbv_dmabuf_batch_post(&c->job->batch, true);
+	if (batch->submitted) {
+		/* RESEND. tbv_dmabuf_cancel() lets a WR complete once its DMA
+		 * is done, so the buffer of a canceled one may hold something
+		 * else by now: fail it, which stops the rails. Under one lock
+		 * with the post, a later cancel waits for these frames too. */
+		ret = batch->canceled ? -ECANCELED : tbv_dmabuf_batch_reset(batch);
+		if (!ret) {
+			c->m.attempt++;
+			atomic64_inc(&dmabuf_resend_tx);
+		}
+	}
+	if (!ret)
+		ret = tbv_dmabuf_batch_post(batch, true);
 	mutex_unlock(&dmabuf_engine.tx_lock);
 	tbv_perf_wire(&c->m, true, "batch_post", perf_start, ret, 0);
 	*status_out = ret;
@@ -2885,6 +3009,8 @@ tbv_dmabuf_tx_wait_done(struct tbv_dmabuf_tx_ctx *c, int *status_out)
 	*status_out = ret;
 	if (ret == TBV_DMABUF_DONE)
 		return TBV_DMABUF_TX_EV_DONE_OK;
+	if (ret == TBV_DMABUF_RESEND)
+		return TBV_DMABUF_TX_EV_DONE_RESEND;
 	if (ret == TBV_DMABUF_BUSY || ret == -ETIMEDOUT)
 		return TBV_DMABUF_TX_EV_DONE_BUSY;
 	return TBV_DMABUF_TX_EV_DONE_ERR;

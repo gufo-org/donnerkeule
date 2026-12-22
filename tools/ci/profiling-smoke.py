@@ -285,7 +285,7 @@ struct tbv_rail;
 struct tbv_path { struct tbv_rail *rail; u64 data_tx_completed, data_rx_completed, tx_bytes, rx_bytes; };
 struct tbv_rail { struct tbv_peer *peer; struct tbv_path path; };
 struct tbv_dmabuf_lane { struct tbv_rail *rail; bool perf_active; atomic_t perf_pending;
-                         u32 count; struct tbv_perf_id perf; };
+                         u32 count; struct tbv_perf_id perf; bool corrupt; };
 struct tbv_dmabuf_batch { atomic_t error, pending; int wait; struct tbv_perf_id perf; u64 perf_dma_done_ns; };
 struct ring_frame { u32 size, sof, eof, flags; };
 struct tbv_dmabuf_frame { struct ring_frame frame; struct tbv_dmabuf_batch *batch;
@@ -310,6 +310,8 @@ static struct { int rx_complete_work; } dmabuf_engine;
 #define system_highpri_wq NULL
 #define wake_up_all(p) do { (void)(p); wakes++; } while (0)
 #define queue_work(wq, work) do { (void)(wq); (void)(work); queued++; } while (0)
+static bool fault_frame;
+static bool tbv_control_fault_frame(void) { return fault_frame; }
 static u64 tbv_perf_clock(void) { if (!enabled) return 0; return ++clocks; }
 static void tbv_perf_mark(const struct tbv_perf_id *id, const char *phase, int status, u32 aux) {
     (void)id; (void)status; (void)aux; if (!enabled) return;
@@ -343,7 +345,24 @@ int main(void) {
         struct tbv_dmabuf_frame bad = {.batch = &batch, .lane = &lanes[0], .bytes = 4096,
             .frame = {.sof = TBV_DATA_PDF_FRAME_START, .flags = RING_DESC_CRC_ERROR}};
         tbv_dmabuf_complete(&ring, &bad.frame, false);
-        assert(batch.error == -EBADMSG && state.data_rx_bad_frame == 1 && wakes == 1 && queued == 1);
+        /* A flagged frame used its own descriptor: corrupt, but no error, also
+         * when it was cut short and lost its markers. */
+        assert(!batch.error && lanes[0].corrupt && !lanes[1].corrupt);
+        assert(state.data_rx_bad_frame == 1 && wakes == 1 && queued == 1);
+        batch.pending = 2; lanes[0].corrupt = false;
+        bad.frame = (struct ring_frame){.size = 3840, .eof = 9, .flags = RING_DESC_BUFFER_OVERRUN};
+        tbv_dmabuf_complete(&ring, &bad.frame, false);
+        assert(!batch.error && lanes[0].corrupt && wakes == 1);
+        lanes[0].corrupt = false; fault_frame = true;
+        bad.frame = (struct ring_frame){.sof = TBV_DATA_PDF_FRAME_START};
+        tbv_dmabuf_complete(&ring, &bad.frame, false);
+        assert(!batch.error && lanes[0].corrupt && wakes == 2 && queued == 2);
+        /* A good frame in the wrong place means a frame was lost: fatal. */
+        batch.pending = 2; lanes[0].corrupt = false; fault_frame = false;
+        bad.frame = (struct ring_frame){.sof = TBV_DATA_PDF_FRAME_START, .eof = 2};
+        tbv_dmabuf_complete(&ring, &bad.frame, false);
+        assert(batch.error == -EBADMSG && !lanes[0].corrupt && state.data_rx_bad_frame == 4);
+        assert(wakes == 3 && queued == 3);
         batch.pending = 1; batch.error = 0;
         tbv_dmabuf_complete(&ring, &bad.frame, true);
         assert(batch.error == -ECANCELED && state.data_rx_canceled == 1);

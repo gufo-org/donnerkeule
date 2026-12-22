@@ -276,11 +276,21 @@ use the existing verbs queue. IMM and receive CQ appear once for the whole WR. R
 handled through PREPARE and the existing QP retry settings. Plain WRITE consumes no
 receive WQE; the user must coordinate the destination buffer lifetime themselves.
 
-**The existing retransmission of framed verbs payload does not yet carry over to raw
-GPU frames.** Missing, truncated or corrupt frames complete as errors; payload is not
-blindly sent again. A final marker per rail detects shifted frames after a loss.
-On a data error or an abort after arming, both directions of the affected rails are
-stopped. Both test modules or physical connections must then be reloaded. Clean,
+**Corrupt frames are sent again, missing ones are not.** The NHI marks a frame that
+failed its CRC (or overran its buffer) in the frame's own descriptor. As long as every
+descriptor of the batch was used, both ends of each ring still agree on what comes
+next and only payload was lost. The receiver then withholds DONE; the sender's STATUS,
+10 ms after its own DMA, arms the same pages again and gets RESEND, and the sender
+posts the whole batch once more. No memory is allocated and the WQE, PSN and token stay
+the same. After 3 resends of one batch it fails like any other data error, and so does
+a batch whose WR was canceled meanwhile (QP error or destroy): its buffer may already
+hold something else. `attempt` (byte 40 of the record, zero until a frame is bad) keeps
+a late STATUS reply from triggering a second resend. A build without resends rejects a
+RESEND reply and stops its rails, as it does for the corrupt frame itself.
+
+A missing frame, or two merged into one by an overrun, leaves a descriptor that nothing
+will fill, so the batch cannot be sent again on that ring. A final marker per rail detects the shift. On such a data
+error or an abort after arming, both directions of the affected rails are stopped. Both test modules or physical connections must then be reloaded. Clean,
 fully completed WRs and clean QP changes, by contrast, do not use up the rails.
 Neither does a WR canceled by QP destruction, a QP error or a killed process
 (since November 13): a batch the receiver has not armed is never posted, and an
@@ -298,13 +308,18 @@ test peers.
 
 The module parameter tool `dmabuf_fault` (test only, empty by default; no debugfs,
 because lockdown blocks writable debugfs files) drops, delays, duplicates or fails
-the next messages of a type that this host sends:
+the next messages of a type that this host sends, or treats the next data frames it
+receives as corrupt:
 `echo "commit delay ms=50 count=1 skip=20" > /sys/module/thunderbolt_ibverbs/parameters/dmabuf_fault`.
-Types: `credit cancel commit release done`; actions: `drop fail delay dup`;
+Types: `credit cancel commit release done`; actions: `drop fail delay dup`. For
+received frames: `frame corrupt count=1 skip=1000` (skip counts frames);
 `clear` deletes all rules, reading shows rules and hits. `peers` shows
 `gpu_stopped=1` per rail for stopped rails, and the kernel reports the stop.
 
-Survived without a reload: lost, delayed or duplicated DONE (STATUS); lost, delayed
+Survived without a reload: corrupt frames, up to 3 resends per batch and unless the
+WR is canceled before the resend (the summary counts `dmabuf_resend_rx` and
+`dmabuf_resend_tx`, and the receiver logs the rail);
+lost, delayed or duplicated DONE (STATUS); lost, delayed
 or duplicated CREDIT (PREPARE takes over, CANCEL carries all the data); lost CANCEL
 (BUSY triggers the release); RELEASE up to 300 ms; COMMIT with at least up to 2 s of
 delay (STATUS answers BUSY while a matching credit waits for its COMMIT); QP

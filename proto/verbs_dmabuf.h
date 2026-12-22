@@ -12,6 +12,8 @@
 #define TBV_DMABUF_BATCH_FRAMES 512u
 #define TBV_DMABUF_FRAME_BYTES 4096u
 #define TBV_DMABUF_REPLY 0x8000u
+/* How often one batch may be sent again after corrupt frames. */
+#define TBV_DMABUF_MAX_RESENDS 3u
 
 enum tbv_dmabuf_op {
 	TBV_DMABUF_PREPARE = 5,
@@ -32,6 +34,9 @@ enum tbv_dmabuf_status {
 	TBV_DMABUF_BUSY = 1,
 	TBV_DMABUF_DONE = 2,
 	TBV_DMABUF_RNR = 3,
+	/* STATUS only: every frame landed, but some were corrupt. The receiver
+	 * armed the batch again; send all of it once more. */
+	TBV_DMABUF_RESEND = 4,
 };
 
 struct tbv_dmabuf_wire_lane {
@@ -53,6 +58,11 @@ struct tbv_dmabuf_wire {
 	/* Credit sequence for CREDIT/COMMIT/RELEASE, or the credit a READY
 	 * reply adopted for its PREPARE; zero otherwise. */
 	tbv_wire_u32 credit;
+	/* STATUS and ABORT: how often the sender has sent this batch again; in
+	 * a RESEND reply, the resend it asks for. Zero otherwise, so the wire is
+	 * unchanged until a frame is bad. Builds without resends reject other
+	 * values and stop their rails, as they do for the bad frame itself. */
+	tbv_wire_u32 attempt;
 	struct tbv_dmabuf_wire_lane lanes[TBV_DMABUF_MAX_RAILS];
 };
 
@@ -95,8 +105,12 @@ static inline bool tbv_dmabuf_opcode(tbv_wire_u8 op)
 
 static inline int tbv_dmabuf_shape(const struct tbv_dmabuf_wire *m)
 {
+	tbv_wire_u16 op = m->op & ~TBV_DMABUF_REPLY;
 	tbv_wire_u32 frames;
 
+	if (m->attempt > TBV_DMABUF_MAX_RESENDS ||
+	    (m->attempt && op != TBV_DMABUF_STATUS && op != TBV_DMABUF_ABORT))
+		return -EINVAL;
 	if (!m->token || !m->count || m->count > TBV_DMABUF_MAX_RAILS ||
 	    !tbv_dmabuf_opcode(m->hdr.opcode) ||
 	    m->hdr.psn > 0xffffffu || !m->hdr.src_qp || !m->hdr.dest_qp ||
@@ -140,6 +154,7 @@ static inline int tbv_dmabuf_wire_build(void *buf, size_t size,
 	tbv_wire_put_le32(p + 32, TBV_DMABUF_WIRE_MAGIC);
 	tbv_wire_put_le16(p + 36, TBV_DMABUF_WIRE_VERSION);
 	tbv_wire_put_le16(p + 38, m->op);
+	tbv_wire_put_le32(p + 40, m->attempt);
 	tbv_wire_put_le32(p + 44, m->status);
 	tbv_wire_put_le64(p + 48, m->token);
 	memcpy(p + 56, m->src_host, 16);
@@ -173,7 +188,7 @@ static inline int tbv_dmabuf_wire_parse(const void *buf, size_t size,
 		(TBV_DMABUF_WIRE_SIZE - 12) / 4 ||
 	    tbv_wire_get_le32(p + 32) != TBV_DMABUF_WIRE_MAGIC ||
 	    tbv_wire_get_le16(p + 36) != TBV_DMABUF_WIRE_VERSION ||
-	    tbv_wire_get_le32(p + 40) || tbv_wire_get_le32(p + 248))
+	    tbv_wire_get_le32(p + 248))
 		return -EINVAL;
 	op = tbv_wire_get_le16(p + 38);
 	if ((op & ~TBV_DMABUF_REPLY) < TBV_DMABUF_PREPARE ||
@@ -182,6 +197,7 @@ static inline int tbv_dmabuf_wire_parse(const void *buf, size_t size,
 		return -EINVAL;
 	memset(m, 0, sizeof(*m));
 	m->op = op;
+	m->attempt = tbv_wire_get_le32(p + 40);
 	m->status = (int)tbv_wire_get_le32(p + 44);
 	m->token = tbv_wire_get_le64(p + 48);
 	memcpy(m->src_host, p + 56, 16);

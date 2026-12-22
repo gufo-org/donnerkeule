@@ -362,6 +362,10 @@ static int tbv_ctrl_xdomain_exchange(struct tbv_peer *peer,
 	    reply.op != (m->op | TBV_DMABUF_REPLY) ||
 	    !tbv_dmabuf_wire_same(m, &reply, true))
 		return -EPROTO;
+	/* A late reply to a STATUS from before a resend says nothing about the
+	 * frames sent since; acting on its RESEND would send them twice. */
+	if (reply.attempt != m->attempt + (reply.status == TBV_DMABUF_RESEND))
+		return TBV_DMABUF_BUSY;
 	if (credit)
 		*credit = reply.credit;
 	return reply.status;
@@ -424,19 +428,21 @@ int tbv_control_wait_done(struct tbv_ctrl_pending *p, u32 timeout_ms)
  * off until a rule is written and only touches what this host transmits. */
 enum tbv_fault_kind {
 	FAULT_CREDIT, FAULT_CANCEL, FAULT_COMMIT, FAULT_RELEASE, FAULT_DONE,
+	FAULT_FRAME,
 	FAULT_KINDS,
 };
 
 enum tbv_fault_action {
 	FAULT_NONE, FAULT_DROP, FAULT_FAIL, FAULT_DELAY, FAULT_DUP,
+	FAULT_CORRUPT,
 };
 
 static const char * const fault_kind_names[] = {
-	"credit", "cancel", "commit", "release", "done",
+	"credit", "cancel", "commit", "release", "done", "frame",
 };
 
 static const char * const fault_action_names[] = {
-	"none", "drop", "fail", "delay", "dup",
+	"none", "drop", "fail", "delay", "dup", "corrupt",
 };
 
 struct tbv_fault_rule {
@@ -511,10 +517,11 @@ static int tbv_fault_parse(char *line)
 	word = strsep(&line, " \t\n");
 	if (kind == FAULT_KINDS || !word)
 		return -EINVAL;
-	for (i = FAULT_DROP; i <= FAULT_DUP; i++)
+	for (i = FAULT_DROP; i <= FAULT_CORRUPT; i++)
 		if (!strcmp(word, fault_action_names[i]))
 			rule.action = i;
-	if (!rule.action)
+	/* A frame can only arrive corrupt, a notification never does. */
+	if (!rule.action || (kind == FAULT_FRAME) != (rule.action == FAULT_CORRUPT))
 		return -EINVAL;
 	while ((word = strsep(&line, " \t\n"))) {
 		u32 *field;
@@ -542,6 +549,14 @@ static int tbv_fault_parse(char *line)
 	fault_rules[kind] = rule;
 	spin_unlock_irqrestore(&fault_lock, flags);
 	return 0;
+}
+
+/* Treat this received data frame as one the NHI flagged with a CRC error. */
+bool tbv_control_fault_frame(void)
+{
+	u32 ms;
+
+	return tbv_fault_take(FAULT_FRAME, &ms) == FAULT_CORRUPT;
 }
 
 static void tbv_fault_late_work(struct work_struct *work)
@@ -664,7 +679,7 @@ static const struct kernel_param_ops tbv_fault_ops = {
 };
 module_param_cb(dmabuf_fault, &tbv_fault_ops, NULL, 0600);
 MODULE_PARM_DESC(dmabuf_fault,
-	"Test only: write '<credit|cancel|commit|release|done> <drop|fail|delay|dup> [count=N] [skip=N] [ms=N]' or 'clear' to fault pushed notifications this host sends; read the rules and hits");
+	"Test only: write '<credit|cancel|commit|release|done> <drop|fail|delay|dup> [count=N] [skip=N] [ms=N]' 'frame corrupt [count=N] [skip=N]' or 'clear' to fault pushed notifications this host sends, or data frames it receives; read the rules and hits");
 
 /* Credits require pushed notifications on XDomain from both peers. */
 bool tbv_control_credits(const struct tbv_control *ctrl)
