@@ -31,9 +31,13 @@ struct list_head { struct list_head *next; };
          ((pos) = (void *)n, 1); n = n->next)
 #define mutex_lock(p) ((void)(p))
 #define mutex_unlock(p) ((void)(p))
-#define atomic_read(p) (*(p))
+/* read_hook stages a ring callback that runs just before one atomic_read(). */
+static void (*read_hook)(const int *);
+static int mock_atomic_read(const int *p) { if (read_hook) read_hook(p); return *p; }
+#define atomic_read(p) mock_atomic_read(p)
 #define msecs_to_jiffies(ms) (ms)
 #define dma_rmb() ((void)0)
+#define smp_rmb() ((void)0)
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 #define mod_delayed_work(wq, work, delay) ((void)(delay))
 #define READ_ONCE(x) (x)
@@ -195,6 +199,13 @@ static void complete_armed_batch(void) {
     dmabuf_engine.rx.batch.pending = 0;
     assert(tbv_dmabuf_rx_reap_impl() == TBV_DMABUF_DONE);
 }
+/* The batch's last frame lands, and is bad, right before its count is read. */
+static void last_frame_is_bad(const int *p) {
+    if (p != &dmabuf_engine.rx.batch.pending) return;
+    read_hook = NULL;
+    dmabuf_engine.rx.batch.error = -EBADMSG;
+    dmabuf_engine.rx.batch.pending = 0;
+}
 int main(void) {
     struct tbv_state state = {0};
     struct tbv_peer peer = { .state = &state, .remote_host_known = true };
@@ -242,6 +253,12 @@ int main(void) {
         assert(ctrl.refs == 1 && !rail.refs && ref_gets == ref_puts);
         tbv_dmabuf_cancel_recv(&rail); assert(finishes == before + 1);
     }
+    // A reap that races the last frame's callback must see that frame's error.
+    m.token++;
+    assert(tbv_dmabuf_control_request(&peer, &ctrl, &m) == TBV_DMABUF_READY);
+    read_hook = last_frame_is_bad;
+    assert(tbv_dmabuf_rx_reap_impl() == -EBADMSG && !read_hook);
+    assert(dmabuf_engine.rx.state == TBV_DMABUF_RX_CACHED && notified == -EBADMSG);
     assert(dmabuf_cancel_rx_stopped == 1 && !dmabuf_cancel_rx_drained);
     // QP destroy with an armed batch: the sender was told READY and posts, so
     // the frames land during the wait and the batch completes normally.

@@ -1617,14 +1617,20 @@ void tbv_dmabuf_cancel_recv(void *owner)
 static int tbv_dmabuf_rx_reap_impl(void)
 {
 	struct tbv_dmabuf_rx *rx = &dmabuf_engine.rx;
+	bool pending;
 	u32 i;
-	int ret = atomic_read(&rx->batch.error);
+	int ret;
 
 	if (rx->state != TBV_DMABUF_RX_ARMED)
 		return TBV_DMABUF_DONE;
+	/* A callback records its frame's error before it drops the count. Read
+	 * them in the other order, or the last frame's error goes unseen. */
+	pending = atomic_read(&rx->batch.pending);
+	smp_rmb();
+	ret = atomic_read(&rx->batch.error);
 	if (ret)
 		goto fail;
-	if (atomic_read(&rx->batch.pending))
+	if (pending)
 		return TBV_DMABUF_BUSY;
 	dma_rmb();
 	ret = rx->deferred;
