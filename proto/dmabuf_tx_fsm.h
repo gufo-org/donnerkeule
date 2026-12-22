@@ -48,6 +48,7 @@ enum tbv_dmabuf_tx_event {
 	TBV_DMABUF_TX_EV_DMA_ERR,
 	TBV_DMABUF_TX_EV_DONE_OK,
 	TBV_DMABUF_TX_EV_DONE_BUSY,
+	TBV_DMABUF_TX_EV_DONE_RESEND,
 	TBV_DMABUF_TX_EV_DONE_ERR,
 	TBV_DMABUF_TX_EV_ABORT_DONE,
 };
@@ -231,6 +232,12 @@ tbv_dmabuf_tx_fsm_step(struct tbv_dmabuf_tx_fsm *fsm,
 				return TBV_DMABUF_TX_ACT_ABORT;
 			}
 			return TBV_DMABUF_TX_ACT_SLEEP_DONE;
+		}
+		if (ev == TBV_DMABUF_TX_EV_DONE_RESEND) {
+			/* The receiver is armed again and counts on these
+			 * frames. The post fails for a canceled WR. */
+			fsm->state = TBV_DMABUF_TX_POST;
+			return TBV_DMABUF_TX_ACT_POST;
 		}
 		fsm->err = status;
 		fsm->state = TBV_DMABUF_TX_ABORT;

@@ -9,7 +9,7 @@ counters = declaration(source, r"^enum tbv_dmabuf_credit_counter \{[\s\S]*?^\};"
 body = functions(source, (
     "tbv_dmabuf_rx_active", "tbv_dmabuf_same", "tbv_dmabuf_rx_notify",
     "tbv_dmabuf_rx_finish", "tbv_dmabuf_want_clear", "tbv_dmabuf_cancel_recv",
-    "tbv_dmabuf_rx_reap_impl", "tbv_dmabuf_credit_match", "tbv_dmabuf_token_fresh",
+    "tbv_dmabuf_batch_corrupt", "tbv_dmabuf_rx_resend", "tbv_dmabuf_rx_reap_impl", "tbv_dmabuf_credit_match", "tbv_dmabuf_token_fresh",
     "tbv_dmabuf_spec_adopt", "tbv_dmabuf_spec_drop", "tbv_dmabuf_spec_cancel",
     "tbv_dmabuf_spec_poll", "tbv_dmabuf_credit_arm", "tbv_dmabuf_credit_next",
     "tbv_dmabuf_credit_work", "tbv_dmabuf_recv_posted", "tbv_dmabuf_credit_commit",
@@ -31,9 +31,13 @@ struct list_head { struct list_head *next; };
          ((pos) = (void *)n, 1); n = n->next)
 #define mutex_lock(p) ((void)(p))
 #define mutex_unlock(p) ((void)(p))
-#define atomic_read(p) (*(p))
+/* read_hook stages a ring callback that runs just before one atomic_read(). */
+static void (*read_hook)(const int *);
+static int mock_atomic_read(const int *p) { if (read_hook) read_hook(p); return *p; }
+#define atomic_read(p) mock_atomic_read(p)
 #define msecs_to_jiffies(ms) (ms)
 #define dma_rmb() ((void)0)
+#define smp_rmb() ((void)0)
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 #define mod_delayed_work(wq, work, delay) ((void)(delay))
 #define READ_ONCE(x) (x)
@@ -47,7 +51,7 @@ static long mock_wait_timeout(bool condition) { return condition ? 1 : 0; }
 typedef long long atomic64_t;
 #define atomic64_inc(p) (++*(p))
 #define TBV_DMABUF_CANCEL_DRAIN_MS 200
-static atomic64_t dmabuf_cancel_rx_drained, dmabuf_cancel_rx_stopped;
+static atomic64_t dmabuf_cancel_rx_drained, dmabuf_cancel_rx_stopped, dmabuf_resend_rx;
 #define queue_work(wq, work) mock_queue_work()
 #define pr_warn_ratelimited(...) ((void)0)
 static unsigned long jiffies;
@@ -61,7 +65,7 @@ static unsigned int begins, finishes, copies, drops, ref_gets, ref_puts, notific
 static int notified;
 struct tbv_control { int refs; };
 struct tbv_peer;
-struct tbv_rail { int refs; struct tbv_peer *peer; };
+struct tbv_rail { int refs; struct tbv_peer *peer; unsigned int rail_id; };
 struct tbv_state { int lock; struct list_head peers; };
 struct tbv_peer {
     struct list_head node;
@@ -81,6 +85,7 @@ struct tbv_dmabuf_lane {
     struct tbv_rail *rail;
     u32 first, count, staging_bytes;
     void *staging;
+    bool corrupt;
 };
 struct tbv_dmabuf_batch {
     struct tbv_dmabuf_lane lanes[TBV_DMABUF_MAX_RAILS];
@@ -183,6 +188,11 @@ static int tbv_dmabuf_batch_alloc(struct tbv_dmabuf_batch *batch,
     return alloc_result;
 }
 static int tbv_dmabuf_batch_post(struct tbv_dmabuf_batch *b, bool tx) { return post_result; }
+static int tbv_dmabuf_batch_reset(struct tbv_dmabuf_batch *b) {
+    assert(!b->pending && !b->error);
+    b->pending = 1; b->lanes[0].corrupt = false;
+    return 0;
+}
 static unsigned int kicks;
 static void tbv_dmabuf_batch_kick(struct tbv_dmabuf_batch *b, bool tx) { kicks++; }
 static int system_unbound_wq __attribute__((unused));
@@ -194,6 +204,13 @@ cases = r"""
 static void complete_armed_batch(void) {
     dmabuf_engine.rx.batch.pending = 0;
     assert(tbv_dmabuf_rx_reap_impl() == TBV_DMABUF_DONE);
+}
+/* The batch's last frame lands, and is bad, right before its count is read. */
+static void last_frame_is_bad(const int *p) {
+    if (p != &dmabuf_engine.rx.batch.pending) return;
+    read_hook = NULL;
+    dmabuf_engine.rx.batch.error = -EBADMSG;
+    dmabuf_engine.rx.batch.pending = 0;
 }
 int main(void) {
     struct tbv_state state = {0};
@@ -242,6 +259,12 @@ int main(void) {
         assert(ctrl.refs == 1 && !rail.refs && ref_gets == ref_puts);
         tbv_dmabuf_cancel_recv(&rail); assert(finishes == before + 1);
     }
+    // A reap that races the last frame's callback must see that frame's error.
+    m.token++;
+    assert(tbv_dmabuf_control_request(&peer, &ctrl, &m) == TBV_DMABUF_READY);
+    read_hook = last_frame_is_bad;
+    assert(tbv_dmabuf_rx_reap_impl() == -EBADMSG && !read_hook);
+    assert(dmabuf_engine.rx.state == TBV_DMABUF_RX_CACHED && notified == -EBADMSG);
     assert(dmabuf_cancel_rx_stopped == 1 && !dmabuf_cancel_rx_drained);
     // QP destroy with an armed batch: the sender was told READY and posts, so
     // the frames land during the wait and the batch completes normally.
@@ -254,6 +277,59 @@ int main(void) {
         assert(finishes == before + 1 && notified == TBV_DMABUF_DONE);
         assert(stopping_drops == stops_before && dmabuf_cancel_rx_drained == 1);
         assert(dmabuf_engine.rx.state == TBV_DMABUF_RX_CACHED && !rail.refs);
+    }
+    /* Corrupt frames. Once all of a batch landed, the sender's STATUS arms it
+     * again and gets RESEND; no DONE goes out before the frames are good. */
+    for (u32 rounds = 1; rounds <= TBV_DMABUF_MAX_RESENDS + 1; rounds++) {
+        bool gives_up = rounds > TBV_DMABUF_MAX_RESENDS;
+        m.token++; m.op = TBV_DMABUF_PREPARE;
+        assert(tbv_dmabuf_control_request(&peer, &ctrl, &m) == TBV_DMABUF_READY);
+        unsigned int f = finishes, n = notifications, c = copies, stops_before = stopping_drops;
+        struct tbv_dmabuf_wire q = m;
+        q.op = TBV_DMABUF_STATUS;
+        for (u32 k = 0; k < rounds; k++) {
+            dmabuf_engine.rx.batch.lanes[0].corrupt = true;
+            q.attempt = k;
+            assert(tbv_dmabuf_control_request(&peer, &ctrl, &q) == TBV_DMABUF_BUSY);
+            assert(q.attempt == k && dmabuf_engine.rx.attempt == k);
+            dmabuf_engine.rx.batch.pending = 0;
+            if (k == TBV_DMABUF_MAX_RESENDS) break;
+            /* Nothing is armed before the sender asks. */
+            tbv_dmabuf_rx_watch(NULL);
+            assert(dmabuf_engine.rx.attempt == k && !dmabuf_engine.rx.batch.pending);
+            for (int repeat = 0; repeat < 2; repeat++) {
+                q.attempt = k;
+                assert(tbv_dmabuf_control_request(&peer, &ctrl, &q) == TBV_DMABUF_RESEND);
+                assert(q.attempt == k + 1 && dmabuf_engine.rx.attempt == k + 1);
+            }
+            assert(tbv_dmabuf_control_request(&peer, &ctrl, &q) == TBV_DMABUF_BUSY);
+        }
+        assert(finishes == f && notifications == n && copies == c && stopping_drops == stops_before);
+        if (gives_up) {
+            assert(tbv_dmabuf_control_request(&peer, &ctrl, &q) == -EBADMSG);
+            assert(stopping_drops == stops_before + 1 && copies == c);
+        } else {
+            dmabuf_engine.rx.batch.pending = 0;
+            assert(tbv_dmabuf_control_request(&peer, &ctrl, &q) == TBV_DMABUF_DONE);
+            assert(stopping_drops == stops_before && copies == c + 1);
+            q.attempt = 0;
+            assert(tbv_dmabuf_control_request(&peer, &ctrl, &q) == TBV_DMABUF_DONE);
+        }
+        assert(finishes == f + 1 && notifications == n + 1 && !rail.refs && ctrl.refs == 1);
+    }
+    // Rings that cannot be armed again are stopped.
+    m.token++;
+    assert(tbv_dmabuf_control_request(&peer, &ctrl, &m) == TBV_DMABUF_READY);
+    {
+        unsigned int stops_before = stopping_drops;
+        dmabuf_engine.rx.batch.lanes[0].corrupt = true;
+        dmabuf_engine.rx.batch.pending = 0;
+        post_result = -ENOTCONN;
+        struct tbv_dmabuf_wire q = m;
+        q.op = TBV_DMABUF_STATUS;
+        assert(tbv_dmabuf_control_request(&peer, &ctrl, &q) == -ENOTCONN);
+        assert(stopping_drops == stops_before + 1 && dmabuf_engine.rx.state == TBV_DMABUF_RX_CACHED);
+        post_result = 0;
     }
     // The watchdog gives a dead WR's armed batch the same grace, then cancels.
     for (int lands = 1; lands >= 0; lands--) {
@@ -317,6 +393,15 @@ int main(void) {
     assert(counts[CREDIT_COMMITTED] == 1 && !dmabuf_engine.rx.credit_ctrl);
     assert(dmabuf_engine.rx.request.op == TBV_DMABUF_PREPARE && !dmabuf_engine.rx.request.credit);
     assert(peer.dmabuf_rx_token == 101);
+    /* Frames that landed corrupt before the COMMIT that claims them. */
+    {
+        struct tbv_dmabuf_wire q = dmabuf_engine.rx.request;
+        q.op = TBV_DMABUF_STATUS;
+        dmabuf_engine.rx.batch.lanes[0].corrupt = true;
+        dmabuf_engine.rx.batch.pending = 0;
+        assert(tbv_dmabuf_control_request(&peer, &ctrl, &q) == TBV_DMABUF_RESEND && q.attempt == 1);
+        assert(finishes == f0);
+    }
     /* The next WQE is not posted yet: remember the stream, arm on post. */
     peek_result = -EAGAIN;
     dmabuf_engine.rx.batch.pending = 0;
@@ -398,7 +483,7 @@ int main(void) {
     tbv_dmabuf_disconnect(&link_rail);
     assert(!dmabuf_engine.want_ctrl && !dmabuf_engine.want_owner);
     assert(ctrl.refs == 1 && ref_gets == ref_puts && !rail.refs);
-    puts("Verbs RX state: PASS (multi-batch, retry, cached result, empty barrier, errors, disconnect, ownership, credits)");
+    puts("Verbs RX state: PASS (multi-batch, retry, cached result, empty barrier, errors, resend, disconnect, ownership, credits)");
     return 0;
 }
 """

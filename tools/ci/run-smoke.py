@@ -29,7 +29,7 @@ PY_TESTS = {
         "verbs-rx-state", "host-credit-peek", "bench-helpers",
         "profiling", "framework-desktop", "rx-error-recovery", "descriptor-session",
         "dual-strix-doctor", "build-contract",
-        "native-build-backpressure", "verbs-dmabuf-cancel",
+        "native-build-backpressure", "verbs-dmabuf-cancel", "verbs-resend",
     )
 }
 PY_TESTS.update({

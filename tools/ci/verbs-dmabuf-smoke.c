@@ -79,6 +79,29 @@ int main(void)
 	memcpy(bad, packet, sizeof(bad));
 	bad[160] = 5;
 	assert(tbv_dmabuf_wire_parse(bad, sizeof(bad), &decoded) == -EINVAL);
+	/* Byte 40 counts resends. Only STATUS and ABORT carry it, and it is no
+	 * part of a transaction's identity. */
+	for (op = TBV_DMABUF_PREPARE; op <= TBV_DMABUF_OP_LAST; op++) {
+		m = message(4, 8 * 1024 * 1024);
+		m.op = op;
+		m.credit = tbv_dmabuf_credit_op(op);
+		assert(tbv_dmabuf_wire_build(packet, sizeof(packet), &m, 1) == 252);
+		assert(!packet[40] && !packet[41] && !packet[42] && !packet[43]);
+		m.attempt = TBV_DMABUF_MAX_RESENDS;
+		if (op != TBV_DMABUF_STATUS && op != TBV_DMABUF_ABORT) {
+			assert(tbv_dmabuf_wire_build(packet, sizeof(packet), &m, 1) == -EINVAL);
+			continue;
+		}
+		assert(tbv_dmabuf_wire_build(packet, sizeof(packet), &m, 1) == 252);
+		assert(packet[40] == TBV_DMABUF_MAX_RESENDS);
+		assert(tbv_dmabuf_wire_parse(packet, sizeof(packet), &decoded) == 0);
+		assert(decoded.attempt == m.attempt);
+		m.attempt = 0;
+		assert(tbv_dmabuf_wire_same(&m, &decoded, true));
+		packet[40]++;
+		assert(tbv_dmabuf_wire_parse(packet, sizeof(packet), &decoded) == -EINVAL);
+	}
+	m = message(4, 8 * 1024 * 1024);
 	m.op = TBV_DMABUF_STATUS | TBV_DMABUF_REPLY;
 	m.status = -EACCES;
 	assert(tbv_dmabuf_wire_build(packet, sizeof(packet), &m, 1) == 252);
