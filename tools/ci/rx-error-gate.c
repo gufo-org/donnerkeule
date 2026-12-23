@@ -52,6 +52,7 @@ static void tbv_path_rx_start_raw(struct tbv_path*p,const struct tbv_native_data
 static int tbv_path_post_rx_frame(struct tbv_data_frame*f){(void)f;reposts++;return repost_error;}
 static void tbv_path_return_rx_data_credit(struct tbv_path*p,u32 n){(void)p;credits+=n;}
 static void tbv_path_add_remote_rx_credits(struct tbv_path*p,u32 n){(void)p;remote_credits+=n;}
+static void tbv_path_add_remote_rx_credits_seq(struct tbv_path*p,u32 n,u16 s){(void)s;tbv_path_add_remote_rx_credits(p,n);}
 static void tbv_rx_bad_header_parse_note(struct tbv_state*s,struct tbv_path*p,const void*b,u32 n,int ret){(void)p;(void)b;(void)n;(void)ret;s->data_rx_bad_header++;}
 static void tbv_rx_bad_header_note(struct tbv_state*s,struct tbv_path*p,atomic64_t*c,const char*why,const struct tbv_native_data_header*h,u32 n,int ret){(void)p;(void)why;(void)h;(void)n;(void)ret;s->data_rx_bad_header++;(*c)++;}
 #include "helpers.c"

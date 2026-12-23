@@ -166,8 +166,10 @@ struct tbv_path {
 	u32 rx_data_credit_pending;
 	/* Native per-path frame sequence (TBV_NATIVE_DATA_PATH_SEQ_*). */
 	u16 tx_data_seq;
+	u16 tx_seq_reserved;
 	u16 rx_data_seq_next;
 	bool rx_data_seq_valid;
+	unsigned long tx_credit_last_jiffies;
 	spinlock_t tx_lock;
 	struct list_head tx_free;
 	struct list_head tx_control_free;
@@ -177,6 +179,7 @@ struct tbv_path {
 	struct list_head tx_zcopy_inflight;
 	struct delayed_work tx_poll_work;
 	struct delayed_work rx_supp_poll_work;
+	struct delayed_work tx_credit_stall_work;
 	/*
 	 * Blocks of native sends whose frames this path still has to build
 	 * (ibdev.c). A work item builds them in order, in parallel with the
@@ -496,6 +499,8 @@ int tbv_path_enable_tunnel(struct tbv_path *path, struct tb_xdomain *xd,
 int tbv_path_disable_tunnel(struct tbv_path *path, struct tb_xdomain *xd);
 void tbv_path_set_remote_rx_capacity(struct tbv_path *path, u32 rx_ring_size);
 void tbv_path_add_remote_rx_credits(struct tbv_path *path, u32 credits);
+void tbv_path_add_remote_rx_credits_seq(struct tbv_path *path, u32 credits,
+					u16 seq_word);
 int tbv_path_claim_tx_frames(struct tbv_path *path, u32 frames,
 			     struct list_head *list);
 void tbv_path_release_tx_frames(struct tbv_path *path,

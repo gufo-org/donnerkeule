@@ -577,6 +577,8 @@ static void tbv_rx_queue_rdma_read_req_work(
 static void tbv_qp_timeout_work(struct work_struct *work);
 static void tbv_release_send_segments(struct tbv_send_segment *segs,
 				      int nsegs);
+static void tbv_ibdev_cancel_path_build_jobs(struct tbv_path *path,
+					     struct tbv_send_ctx *send);
 static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 					   enum tbv_send_post_reason reason);
 static int tbv_dmabuf_post_send(struct tbv_send_ctx *ctx);
@@ -1613,6 +1615,7 @@ static void tbv_cancel_send_ctx_packets(struct tbv_send_ctx *send)
 		 * exactly one rail and that rail's path is the only place this
 		 * send_ctx could have been queued for TX.
 		 */
+		tbv_ibdev_cancel_path_build_jobs(&tqp->rail->path, send);
 		tbv_path_cancel_data_owner_ctx(&tqp->rail->path, send);
 		return;
 	}
@@ -1623,12 +1626,15 @@ static void tbv_cancel_send_ctx_packets(struct tbv_send_ctx *send)
 	mutex_unlock(&tqp->owner->lock);
 
 	if (!path_count) {
+		tbv_ibdev_cancel_path_build_jobs(&tqp->rail->path, send);
 		tbv_path_cancel_data_owner_ctx(&tqp->rail->path, send);
 		return;
 	}
 
-	for (i = 0; i < path_count; i++)
+	for (i = 0; i < path_count; i++) {
+		tbv_ibdev_cancel_path_build_jobs(paths[i], send);
 		tbv_path_cancel_data_owner_ctx(paths[i], send);
+	}
 	tbv_release_path_refs(paths, path_count);
 }
 
@@ -4033,10 +4039,13 @@ static bool tbv_native_send_run_build_job(struct tbv_send_build_job *job)
 						  job->nfrags,
 						  job->block_striping, &done);
 	if (ret == -EAGAIN) {
-		job->first_frag += done * stride;
-		job->nfrags -= done;
-		atomic64_inc(&ctx->tqp->owner->data_wr_block_deferred);
-		return true;
+		if (!tbv_send_build_needless(ctx)) {
+			job->first_frag += done * stride;
+			job->nfrags -= done;
+			atomic64_inc(&ctx->tqp->owner->data_wr_block_deferred);
+			return true;
+		}
+		ret = -ECANCELED;
 	}
 	/*
 	 * Frames that will not be sent must not keep the send pending; the
@@ -4045,6 +4054,34 @@ static bool tbv_native_send_run_build_job(struct tbv_send_build_job *job)
 	if (ret)
 		tbv_send_retire_frames(ctx, job->nfrags - done, 0);
 	return false;
+}
+
+static void tbv_ibdev_cancel_path_build_jobs(struct tbv_path *path,
+					     struct tbv_send_ctx *send)
+{
+	struct tbv_send_build_job *job, *tmp;
+	LIST_HEAD(canceled);
+	unsigned long flags;
+
+	if (!path || !send)
+		return;
+
+	spin_lock_irqsave(&path->build_lock, flags);
+	list_for_each_entry_safe(job, tmp, &path->build_jobs, node) {
+		if (job->send != send)
+			continue;
+		list_del_init(&job->node);
+		list_add_tail(&job->node, &canceled);
+	}
+	spin_unlock_irqrestore(&path->build_lock, flags);
+
+	list_for_each_entry_safe(job, tmp, &canceled, node) {
+		list_del_init(&job->node);
+		tbv_send_retire_frames(send, job->nfrags, 0);
+		tbv_send_ctx_put(job->send);
+		tbv_release_path_refs(&job->path, 1);
+		kfree(job);
+	}
 }
 
 static struct workqueue_struct *tbv_send_build_wq(struct tbv_send_ctx *ctx)
@@ -4168,8 +4205,24 @@ void tbv_ibdev_path_build_work(struct work_struct *work)
 			 * The ring drains as frames complete: resume this job
 			 * first so the path keeps sending blocks in order.
 			 * The job's rail reference keeps the path alive.
+			 * Re-check needless under build_lock so cancellation
+			 * after completed/closing can never miss a deferred job.
 			 */
 			spin_lock_irqsave(&path->build_lock, flags);
+			if ((job->send && tbv_send_build_needless(job->send)) ||
+			    (job->read_resp &&
+			     (READ_ONCE(job->read_resp->closing) ||
+			      READ_ONCE(job->read_resp->tqp->closing) ||
+			      READ_ONCE(job->read_resp->tqp->state) ==
+				      IB_QPS_ERR))) {
+				spin_unlock_irqrestore(&path->build_lock,
+						       flags);
+				if (job->send)
+					tbv_send_retire_frames(job->send,
+							       job->nfrags, 0);
+				list_add_tail(&job->node, &done);
+				continue;
+			}
 			list_add(&job->node, &path->build_jobs);
 			spin_unlock_irqrestore(&path->build_lock, flags);
 			if (tbv_path_arm_build_wake(path, needed))
